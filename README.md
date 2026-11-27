@@ -1,12 +1,21 @@
-# Edu Nara — Fase 1
+# Edu Nara
 
-Fondasi kelas nyata: login admin, aktivitas kosong, sesi draft/open/closed/ended,
-join anonim, ruang tunggu live SSE. UI Indonesia, responsif, form server tetap
-berfungsi tanpa JavaScript (SSE membutuhkan JavaScript).
+Edu Nara membantu dosen menyiapkan aktivitas, membuka sesi dan membagikan kode kelas. Mahasiswa bergabung lewat `/join` dengan nama tampilan.
 
-**Belum tersedia:** editor/submission Multiple Choice, Word Cloud, Board, Crossword,
-QR/scanner, upload, hasil, reset/CSV. `/mock/*` dan `/design` adalah demo Fase 0,
-bukan data kelas nyata. Jangan gunakan demo sebagai bukti backend fitur tersebut.
+## Aktivitas kelas
+
+Audit source pada Jumat, 27 November 2026 menggunakan commit `d718d61`. Editor berada di `/admin/activities/[id]/` dan peserta mengerjakan aktivitas di `/play/[sessionCode]`. Riwayat berikut dapat diperiksa dengan `git show <commit>`.
+
+| Aktivitas | Yang dapat dilakukan di kelas | Editor dan bukti implementasi |
+|---|---|---|
+| Quiz (Multiple Choice) | Dosen menyusun soal dan opsi, memandu kuis atau mengizinkan pengerjaan mandiri, lalu mengekspor hasil CSV. | `poll` · `90aec47` (27 September 2026), `15c1322` (28 September 2026) |
+| Word Cloud | Peserta mengirim kata untuk pertanyaan aktif. Dosen memoderasi respons dan menampilkan awan kata. | `wordcloud` · `6ebf21d` (27 September 2026), `fafb3b8` (28 September 2026) |
+| Board | Peserta menaruh kartu teks, tautan atau gambar di kolom. Dosen dapat memoderasi kartu. | `board` · `fb64638` (29 September 2026), `2cf358f` (30 September 2026) |
+| Crossword | Dosen menyusun teka-teki silang dan petunjuk. Peserta mengisi kotak, menyimpan progres dan memeriksa jawaban. | `crossword` · `111a15c` (7 Oktober 2026) |
+
+**Draft dengan AI.** Kunci API milik dosen hanya memberi akses untuk membuat draft Board baru berisi judul dan kolom melalui `POST /api/v1/admin/activities` (`32603cb`, 27 Oktober 2026). Dosen meninjau draft dan meluncurkan sesi lewat UI. Kunci ini tidak dapat membaca data kelas, mengedit aktivitas, membuka sesi, atau membuat Quiz, Word Cloud maupun Crossword. [Panduan API AI](docs/EDU-NARA-AI-API.md)
+
+**Pemulihan kelas.** Snapshot SQLite menyimpan kartu dan referensi gambar. Untuk memulihkan gambar unggahan dan pratinjau tautan yang disimpan, operator juga memerlukan berkas dari direktori uploads yang sesuai. Pemulihan kelas bergambar belum terbukti. Identitas rilis dan hasil pemeriksaan Pi 5 tercatat di [panduan operator](docs/DEPLOY.md#baseline-pi-5-dan-cakupan-backup).
 
 ## Jalankan lokal
 
@@ -48,7 +57,7 @@ satu worker, viewport 360/768/1440. Untuk standalone production:
 
 ## Alur
 
-1. Login `/admin/login`; buat aktivitas kosong, pilih jenis untuk fase selanjutnya.
+1. Masuk di `/admin/login`, pilih jenis aktivitas di dasbor, lalu siapkan materi melalui editor.
 2. Luncurkan sesi; kode enam karakter, status awal draft/lobby. Peserta sudah boleh join, tetapi aktivitas belum tampil.
 3. Bagikan tautan `/join?code=...` atau kode; peserta mengisi nama 2–24 karakter dan menunggu dosen.
 4. Klik **Buka sesi** untuk menampilkan soal/aktivitas pertama; admin dan peserta mendapat snapshot serta perubahan status/jumlah melalui SSE.
@@ -63,7 +72,7 @@ satu worker, viewport 360/768/1440. Untuk standalone production:
 - HttpOnly, SameSite=Lax; Secure default. HTTPS selalu Secure. HTTP LAN hanya
   lewat `COOKIE_SECURE=false`, independen dari NODE_ENV; HTTP tidak melindungi password
   dari penyadapan jaringan. Pakai HTTPS untuk publik.
-- Semua mutasi termasuk JSON mensyaratkan Origin persis sama. Set `ORIGIN` URL
+- Untuk mutasi berbasis cookie dari browser, gunakan origin aplikasi yang sama. Set `ORIGIN` URL
   eksternal benar; jangan percaya forwarded headers dari klien sembarang.
 - Batas per socket IP / menit: login 10, join 60, aksi dan SSE 120; SSE tambahan
   per identitas 30. 429 + Retry-After. Map maksimum 10.000 key, fail closed saat penuh.
@@ -72,17 +81,12 @@ satu worker, viewport 360/768/1440. Untuk standalone production:
   Last-Event-ID berisi epoch+sequence; cursor usang/restart/malformed mendapat `resync`.
   Heartbeat tiap 20 detik tanpa ACK; abort membersihkan timer dan subscription;
   expiry/logout dicek ulang setiap heartbeat.
-- Payload SSE hanya judul/kode/status dan **total peserta pernah bergabung**, bukan
-  peserta online. Tidak menyiarkan nama, email, cookie/token, password.
-- State live buffer dan limiter in-memory, satu proses saja. Restart mereset rate
-  limits/buffer, DB tetap menyimpan sesi/identitas. Belum load-tested 100 peserta.
-- Activity Phase1 menyimpan owner/title/type/createdAt. Description/config/editor,
-  archive/updatedAt, participant lastSeen belum diperlukan; tambah pada fase terkait.
+- State live dan pembatas laju disimpan dalam memori satu proses. Data sesi dan identitas tersimpan di SQLite.
 
 ## Mode kuis dan presentasi
 
 Quiz launch memilih **Terpandu presenter** (default UI baru) atau **Mandiri tanpa timer**. Sesi dimulai sebagai lobby: peserta join dan menunggu, soal belum tampil sampai dosen menekan **Buka sesi**. Setelah dibuka, mode terpandu langsung mengaktifkan soal pertama server-side; timer **mulai otomatis** dari `timeLimit` soal, memakai deadline server bersama, dan dosen hanya punya **Stop timer** serta **Reset timer**. Soal aktif hanya menerima jawaban untuk soal itu, dan timer habis menolak submit. Mode mandiri membolehkan mahasiswa mengerjakan soal mana pun tanpa timer global.
 
-Presenter memakai satu toolbar bawah: navigasi sebelumnya/berikutnya/keluar presentasi duduk sebaris dengan kontrol sesi lain. Kontrol navigasi tetap bisa dipakai lewat keyboard, sentuh, dan fullscreen. Tally, jawaban benar, skor, dan leaderboard tetap owner-only; kunci jawaban tidak pernah dikirim ke browser peserta, termasuk setelah dosen membuka hasil.
+Presenter memakai satu toolbar bawah: navigasi sebelumnya/berikutnya/keluar presentasi duduk sebaris dengan kontrol sesi lain. Kontrol navigasi tetap bisa dipakai lewat keyboard, sentuh, dan fullscreen. Presenter dapat meninjau hasil kuis. Payload soal peserta hanya memuat opsi yang bisa dipilih, tanpa penanda jawaban benar.
 
 Deploy, backup, restore: [docs/DEPLOY.md](docs/DEPLOY.md).

@@ -4,12 +4,44 @@ Target yang disetujui: Pi 5 ARM64, `/DATA/AppData/edu-nara` pada disk lokal.
 Path lama `/DATA/App` tidak ada; jangan gunakan. Jangan menaruh DB WAL pada NFS/SMB.
 Source boleh disinkron dari workspace NFS, runtime data harus lokal.
 
+## Baseline Pi 5 dan cakupan backup
+
+**Observasi langsung, Jumat, 27 November 2026, pukul 10.57 WIB.** Operator dapat mengulangi pemeriksaan berikut saat berganti rilis. Semua pemeriksaan produksi pada audit ini bersifat baca saja.
+
+| Pemeriksaan | Hasil |
+|---|---|
+| Git sebelum perubahan dokumentasi | HEAD lokal dan ref GitHub langsung (`git ls-remote origin refs/heads/main`) sama di `d718d6144eca61597db62be84271b840c29c3769` (27 Oktober 2026). |
+| Rilis dan proses | `readlink -e /DATA/AppData/edu-nara/current` menunjuk ke `releases/20261027T104145Z-35244` di bawah direktori proyek. Container `edu-nara-app-1` berjalan dengan tag `edu-nara:20261027T104145Z-35244`, image ID `sha256:6c1f5b72baaa59ec103f68eda12e9e1cb4c6e2817005c8b077eed52784a72944`, status `running / healthy`. |
+| Hubungan dengan Git | Seluruh 164 berkas terlacak di bawah `src/`, `scripts/`, `drizzle/`, `static/` dan berkas build yang dipilih (Dockerfile, Compose, manifest paket, lockfile, konfigurasi Svelte/Vite) cocok byte demi byte antara HEAD dan `current` melalui SHA-256. Tag memakai ID rilis dan label OCI `org.opencontainers.image.revision` kosong. SHA pembentuk image belum dapat dipastikan. |
+| HTTP | `GET http://10.200.10.5:3000/health` memberi HTTP 200 dan `{"ok":true}`. Handler menjalankan `SELECT 1`. Audit ini tidak menjalankan sesi kelas atau latihan restore. |
+| Penyimpanan efektif | Docker mengikat `/DATA/AppData/edu-nara/data` ke `/app/data`, dan `/DATA/AppData/edu-nara/backups` ke `/app/backups`. Jalur DB, media dan tujuan backup di container cocok dengan `/app/data/edu-nara.db`, `/app/data/uploads` dan `/app/backups`. Direktori uploads ada di host. |
+
+Untuk mengulang observasi rilis di Pi 5, catat waktu WIB dan bandingkan tag dengan basename target symlink. Ambil hanya field Docker yang diperlukan.
+
+```sh
+TZ=Asia/Jakarta date '+%F %T %Z'
+readlink -e /DATA/AppData/edu-nara/current
+docker inspect -f '{{.Config.Image}} {{.Image}} {{.State.Status}} {{.State.Health.Status}}{{range .Mounts}}{{println}}{{.Source}} -> {{.Destination}}{{end}}' edu-nara-app-1
+curl -fsS -w ' HTTP %{http_code}\n' http://10.200.10.5:3000/health
+```
+
+**Jalur backup pada rilis tersebut.** Container memuat `scripts/scheduled-backup.ts`. Skrip itu dan CLI manual `scripts/backup.ts` memakai SQLite online backup API. Hasilnya satu file DB. Tabel Board menyimpan `image_id` dan `preview_image_id`; byte gambar disimpan terpisah oleh `src/lib/server/media-storage.ts`. Kedua bind mount memberi persistensi saat container diganti. Menyalin snapshot DB saja meninggalkan kedua jenis gambar di disk asal.
+
+**Jadwal dan konsumen per 27 November 2026.** Crontab akun deploy dan root kosong. Pemeriksaan cron sistem, timer systemd bernama Edu Nara dan referensi langsung ke proyek di unit lokal serta `/usr/local/{bin,sbin}` tidak menemukan pemanggil. Log contoh `/var/log/edu-nara-backup.log` tidak ada. Inventaris berdasarkan metadata di direktori backups menemukan satu file `.db` dan dua file pendamping bersufiks `.db-wal` atau `.db-shm`, seluruhnya bertanggal 29 September 2026. Tidak ada snapshot bernama `edu-nara-YYYYMMDDTHHMMSSZ.db`. Kelengkapan dan integritas file lama belum diuji.
+
+Di repositori, retensi skrip terjadwal mencocokkan pola nama `.db` tersebut, uji maintenance memakai kontrak itu dan contoh restore di bawah menerima `.db`. Audit host tidak menemukan job khusus proyek untuk menyalin media atau mengambil snapshot lama. Jadwal generik tingkat disk/NAS, konsumen di mesin lain, serta salinan operator di luar Pi belum terverifikasi. Operator penyimpanan perlu mengonfirmasi pemanggil, filter nama file, tujuan salinan, retensi dan waktu sukses terakhir sebelum format terjadwal diubah.
+
+**Keputusan untuk tahap 2.** Jika operator menunjukkan mekanisme gabungan, ambil satu hasil selesai dari jalur penyalinan yang sebenarnya. Di staging kosong, pulihkan SQLite beserta uploads dari titik waktu yang sama, jalankan `PRAGMA integrity_check` (hasil `ok`) dan `PRAGMA foreign_key_check` (nol baris). Cocokkan semua ID gambar dan pratinjau unik dari snapshot dengan ukuran dan SHA-256 yang direkam saat backup. Buka kartu bergambar sebagai peserta setelah restart staging. Gunakan kembali mekanisme itu jika pemeriksaan lulus dan pemanggil terjadwal serta salinan akhirnya dapat ditelusuri. Sampai ada bukti tersebut, status pemulihan kelas bergambar tetap terbuka.
+
+**Bukti historis.** Catatan 27 September 2026 mengaitkan `656260e` dengan rilis `20260927T143757Z-656260e`, container healthy dan health sukses. Untuk perbandingan dengan observasi November lihat [riwayat verifikasi Pi 5](PHASE1-VERIFICATION.md).
+
 ## Struktur aman
 
 ```text
 /DATA/AppData/edu-nara/
   private/.env       # deployment user, mode 600; bukan bagian source
   data/              # UID 1000 (node), SQLite WAL
+  backups/           # bind tujuan snapshot SQLite
   releases/<id>/     # source immutable per rilis, .env symlink ke private/.env
   current            # symlink hanya dipromosikan setelah healthy
   staging/           # pengujian terpisah, bukan deployment
@@ -116,7 +148,7 @@ mkdir -m 700 /tmp/edu-nara-restore
 cp /DATA/AppData/edu-nara/backups/edu-nara-YYYYMMDDTHHMMSSZ.db /tmp/edu-nara-restore/restore.db
 DATABASE_PATH=/tmp/edu-nara-restore/restore.db node --import tsx scripts/migrate.ts
 node -e "const D=require('better-sqlite3');const d=new D('/tmp/edu-nara-restore/restore.db');console.log(d.pragma('integrity_check',{simple:true}),d.prepare('select count(*) as admins from admin_users').get());d.close()"
-DATABASE_PATH=/tmp/edu-nara-restore/restore.db ORIGIN=http://127.0.0.1:3001 COOKIE_SECURE=false PORT=3001 node --env-file=/DATA/AppData/edu-nara/private/.env --import tsx scripts/start.ts
+HOST=127.0.0.1 UPLOAD_DIR=/tmp/edu-nara-restore/uploads DATABASE_PATH=/tmp/edu-nara-restore/restore.db ORIGIN=http://127.0.0.1:3001 COOKIE_SECURE=false PORT=3001 node --env-file=/DATA/AppData/edu-nara/private/.env --import tsx scripts/start.ts
 ```
 
 Verify integrity `ok`, expected admin/activity/session/response counts, health endpoint
