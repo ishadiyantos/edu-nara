@@ -1,5 +1,13 @@
 import { expect, test } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import {
+	copyFileSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	rmSync,
+	writeFileSync
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -50,7 +58,7 @@ test('maintenance removes expired credentials and expired ended session data onl
 	}
 });
 
-test('scheduled backup creates unique snapshot and removes snapshots beyond retention', () => {
+test('media-free snapshot needs no uploads directory; retention covers old and new formats only', () => {
 	const dir = mkdtempSync(join(tmpdir(), 'edu-scheduled-backup-'));
 	const source = join(dir, 'source.db');
 	const backups = join(dir, 'backups');
@@ -65,21 +73,42 @@ test('scheduled backup creates unique snapshot and removes snapshots beyond rete
 					...process.env,
 					DATABASE_PATH: source,
 					BACKUP_DIR: backups,
+					UPLOAD_DIR: join(dir, 'uploads'),
 					BACKUP_RETENTION_DAYS: '1',
 					BACKUP_TIMESTAMP: stamp,
 					BACKUP_NOW: String(nowMs)
 				},
 				encoding: 'utf8'
 			});
+		mkdirSync(backups);
+		const legacy = join(backups, 'edu-nara-20251231T000000Z.db');
+		const manual = join(backups, 'manual.db');
+		const result = spawnSync(process.execPath, ['--import', 'tsx', 'scripts/backup.ts', legacy], {
+			env: { ...process.env, DATABASE_PATH: source }
+		});
+		expect(result.status).toBe(0);
+		copyFileSync(legacy, manual);
+		const keep = join(backups, 'edu-nara-20260102T000000Z.db');
+		copyFileSync(legacy, keep); // exactly at the retention cutoff
+		const foreignDir = join(backups, 'edu-nara-20251001T000000Z.db');
+		mkdirSync(foreignDir);
+		writeFileSync(join(foreignDir, 'keep'), 'operator file');
 		expect(run('20260101T000000Z', Date.parse('2026-01-01T00:00:00Z')).status).toBe(0);
 		expect(run('20260103T000000Z', Date.parse('2026-01-03T00:00:00Z')).status).toBe(0);
 		const backup = openDatabase(join(backups, 'edu-nara-20260103T000000Z.db'));
+		expect(backup.sqlite.prepare('SELECT count(*) n FROM edu_nara_backup_media_v1').get()).toEqual({
+			n: 0
+		});
+		expect(existsSync(join(dir, 'uploads'))).toBe(false);
 		expect(backup.sqlite.pragma('integrity_check', { simple: true })).toBe('ok');
 		expect(backup.sqlite.prepare('SELECT count(*) n FROM admin_users').get()).toEqual({ n: 1 });
 		backup.sqlite.close();
-		expect(
-			spawnSync('sh', ['-c', `test ! -e ${join(backups, 'edu-nara-20260101T000000Z.db')}`]).status
-		).toBe(0);
+		expect(readdirSync(backups).sort()).toEqual([
+			'edu-nara-20251001T000000Z.db',
+			'edu-nara-20260102T000000Z.db',
+			'edu-nara-20260103T000000Z.db',
+			'manual.db'
+		]);
 	} finally {
 		store.sqlite.close();
 		rmSync(dir, { recursive: true, force: true });
