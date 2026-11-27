@@ -140,6 +140,112 @@ aktivitas yang tanpa sesi.
 
 Salin snapshot selesai ke media backup di luar Pi dan batasi akses (berisi hash akun/nama peserta). Jangan tar/copy DB aktif beserta WAL sembarang lalu menganggapnya backup konsisten.
 
+### Pulihkan paket kelas dengan media Board
+
+Sejak commit `06c7f04`, backup terjadwal menyimpan DB dan media Board dalam satu `edu-nara-YYYYMMDDTHHMMSSZ.db`. Tabel `edu_nara_backup_media_v1` menandai format ini, termasuk ketika jumlah gambarnya nol. CLI manual dan snapshot versi sebelumnya hanya mencakup DB. Jika tabel tersebut tidak ada, pemulihan gambar memerlukan salinan uploads dari waktu yang sesuai.
+
+Di Pi 5, pilih satu paket selesai dari media backup. Siapkan direktori kerja privat di bawah `/DATA/AppData/edu-nara/staging/`. Jalankan langkah berikut sebagai operator UID 1000 di direktori kerja tersebut. Atur `PACKAGE` ke path absolut paket terpilih dan `IMAGE` ke image yang kompatibel. Dalam latihan, image yang dipakai adalah `edu-nara:staging-06c7f04-x7hc`. Pilih direktori tujuan baru pada disk lokal yang cukup untuk DB, hasil ekstraksi dan ruang kerja SQLite.
+
+```sh
+umask 077
+DEST=$(mktemp -d "$PWD/restored-data-XXXXXXXX")
+```
+
+Simpan program berikut sebagai `restore.cjs` di direktori kerja. Program membaca kembali setiap berkas yang ditulis, mencocokkan seluruh ID dengan snapshot, lalu membuang tabel kemasan pada DB hasil restore. Paket asal dipasang hanya-baca.
+
+```js
+const fs = require('node:fs');
+const { join } = require('node:path');
+const { createHash } = require('node:crypto');
+const Database = require('better-sqlite3');
+const assert = require('node:assert/strict');
+const dest = '/app/data';
+assert.equal(fs.readdirSync(dest).length, 0, 'Direktori tujuan harus kosong');
+const file = join(dest, 'edu-nara.db');
+fs.copyFileSync('/input/package.db', file, fs.constants.COPYFILE_EXCL);
+fs.chmodSync(file, 0o600);
+const db = new Database(file, { fileMustExist: true });
+try {
+  assert.equal(db.pragma('integrity_check', { simple: true }), 'ok');
+  assert.equal(db.pragma('foreign_key_check').length, 0);
+  const refs = new Set(db.prepare(`
+    SELECT image_id AS id FROM board_posts WHERE image_id IS NOT NULL
+    UNION SELECT preview_image_id FROM board_posts WHERE preview_image_id IS NOT NULL
+  `).pluck().all());
+  const total = refs.size;
+  const uploads = join(dest, 'uploads');
+  fs.mkdirSync(uploads, { mode: 0o700 });
+  for (const row of db.prepare('SELECT * FROM edu_nara_backup_media_v1').iterate()) {
+    assert.match(row.id, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+    assert.ok(refs.delete(row.id), 'Media tidak dirujuk');
+    const path = join(uploads, row.id);
+    fs.writeFileSync(path, row.content, { flag: 'wx', mode: 0o600 });
+    const bytes = fs.readFileSync(path);
+    assert.equal(bytes.length, row.size);
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), row.sha256);
+  }
+  assert.equal(refs.size, 0, 'Ada media yang belum dipulihkan');
+  db.exec('DROP TABLE edu_nara_backup_media_v1; VACUUM');
+  assert.equal(db.pragma('integrity_check', { simple: true }), 'ok');
+  assert.equal(db.pragma('foreign_key_check').length, 0);
+  console.log('integrity=ok foreign_keys=0 media_verified=' + total);
+} finally { db.close(); }
+```
+
+Jalankan dari direktori yang memuat `restore.cjs` dengan variabel di atas sudah diisi.
+
+```sh
+set -eu
+test -f "$PACKAGE"
+test -d "$DEST"
+test -z "$(ls -A "$DEST")"
+docker run --rm -i --network none --read-only --user 1000:1000 \
+  --mount "type=bind,src=$PACKAGE,dst=/input/package.db,readonly" \
+  --mount "type=bind,src=$DEST,dst=/app/data" \
+  --entrypoint node "$IMAGE" - < restore.cjs
+```
+
+Lanjutkan setelah proses keluar dengan kode 0, `integrity=ok`, `foreign_keys=0` dan jumlah media sesuai. Bila pemeriksaan gagal, pertahankan paket asal, biarkan instance restore berhenti dan ulangi pada direktori baru setelah penyebabnya diketahui.
+
+Pada project Compose staging, pasang hanya `$DEST:/app/data` untuk service `restored`. Gunakan image yang sama, `DATABASE_PATH=/app/data/edu-nara.db`, `UPLOAD_DIR=/app/data/uploads`, bind `127.0.0.1:19372:3000`, `ORIGIN=http://127.0.0.1:19372` dan `COOKIE_SECURE=false` untuk HTTP loopback ini. Setelah `docker compose create restored`, periksa mount dan port sebelum memulai service. Login dosen memakai akun dari DB hasil restore.
+
+```sh
+docker inspect -f '{{range .Mounts}}{{println .Source .Destination}}{{end}}{{json .HostConfig.PortBindings}}' "$(docker compose ps -aq restored)"
+docker compose start restored
+curl -fsS http://127.0.0.1:19372/health
+```
+
+Buka sesi Board dosen dan gunakan profil browser terpisah untuk peserta yang berhak melihat kartu. Periksa teks, unggahan dan pratinjau. Jalankan `docker compose restart restored` dalam project staging, tunggu health kembali 200 lalu buka ulang kedua halaman dengan cache kosong dan identitas semula.
+
+### Hasil latihan Pi 5, Jumat, 27 November 2026
+
+Pukul **11.08–11.09 WIB**, latihan berjalan pada NVMe ext4 di `/DATA/AppData/edu-nara/staging/restore-board-X7HclWOm/`. Image ARM64 `edu-nara:staging-06c7f04-x7hc` dibangun dari berkas build milik commit GitHub `06c7f04a7b46eaad4704f93668132388659cef03`. Image ID `sha256:29f54a5cde9ee8033a1324079e38aed79973884b1f0b48e294508a880f8fd494` dan label OCI revision diperiksa langsung.
+
+Project Compose `edu-restore-x7hc` memakai port loopback 19371 untuk sumber dan 19372 untuk hasil restore. Sebelum startup, pemeriksaan Docker mencocokkan bind mount sumber dengan `source-data/` dan `packages/`, serta bind mount tujuan dengan `restored-data/` yang masih kosong. Satu kartu sintetis berstatus approved memuat teks, unggahan PNG, dan PNG pratinjau tersimpan. Pratinjau disiapkan sebagai fixture lokal. Peserta uji bergabung dalam sesi terbuka dan dapat melihat kartu penulis lain.
+
+Berikut urutan yang dijalankan dari direktori latihan setelah fixture tersedia. Berkas `restore.sh` berisi blok `docker run` beserta pemeriksaan tujuan di atas.
+
+```sh
+docker compose exec -T source node --import tsx scripts/scheduled-backup.ts </dev/null
+docker compose stop source
+export IMAGE=edu-nara:staging-06c7f04-x7hc
+export PACKAGE="$PWD/packages/edu-nara-20261127T040823Z.db"
+export DEST="$PWD/restored-data"
+sh restore.sh
+docker compose start restored
+```
+
+| Pemeriksaan | Hasil |
+|---|---|
+| Backup dan ekstraksi | Backup berjalan sebagai UID 1000. Satu kartu, dua ID unik, dua berkas pulih. Ukuran dan SHA-256 keduanya cocok dengan paket. Pemeriksaan terpisah terhadap direktori uploads asli juga cocok untuk 2/2 berkas. |
+| SQLite dan HTTP | Sesudah ekstraksi dan sesudah restart, `integrity_check` menghasilkan `ok` dan `foreign_key_check` menghasilkan nol baris. Health setelah restart mengembalikan HTTP 200. |
+| Chromium sebelum restart | Pemilik sesi melalui halaman presenter dan peserta melalui halaman bermain masing-masing melihat teks kartu, unggahan 64 × 48 piksel, serta pratinjau 80 × 36 piksel. Kedua URL media terautentikasi memberi HTTP 200 dan SHA-256 sesuai gambar asal. |
+| Chromium sesudah restart | Waktu mulai container berubah. Dengan identitas semula dalam konteks browser baru, kedua peran kembali melihat teks dan kedua gambar. Dekode gambar, dimensi, HTTP 200 dan SHA-256 lulus kembali untuk setiap peran. |
+
+Empat tangkapan kartu ada di subdirektori privat `render/` pada direktori latihan. Container sumber berhenti sebelum ekstraksi dan container restore dihentikan setelah verifikasi. Bukti ini berlaku untuk paket sintetis dari image kandidat. Aktivasi produksi dan pembuktian job backup operasional masih menunggu tahap berikutnya.
+
+### Snapshot DB lama atau CLI manual
+
 Uji restore **salinan** pada direktori lokal terpisah: gunakan snapshot sebagai
 `DATABASE_PATH`, jangan mount volume produksi. Contoh uji terisolasi terhadap backup:
 
