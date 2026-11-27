@@ -15,7 +15,9 @@ Audit source pada Jumat, 27 November 2026 menggunakan commit `d718d61`. Editor b
 
 **Draft dengan AI.** Kunci API milik dosen hanya memberi akses untuk membuat draft Board baru berisi judul dan kolom melalui `POST /api/v1/admin/activities` (`32603cb`, 27 Oktober 2026). Dosen meninjau draft dan meluncurkan sesi lewat UI. Kunci ini tidak dapat membaca data kelas, mengedit aktivitas, membuka sesi, atau membuat Quiz, Word Cloud maupun Crossword. [Panduan API AI](docs/EDU-NARA-AI-API.md)
 
-**Pemulihan kelas.** Snapshot SQLite menyimpan kartu dan referensi gambar. Untuk memulihkan gambar unggahan dan pratinjau tautan yang disimpan, operator juga memerlukan berkas dari direktori uploads yang sesuai. Pemulihan kelas bergambar belum terbukti. Identitas rilis dan hasil pemeriksaan Pi 5 tercatat di [panduan operator](docs/DEPLOY.md#baseline-pi-5-dan-cakupan-backup).
+**Jika kelas perlu dipulihkan**, beri operator nama kelas, sesi, dan waktu terakhir kartu masih terlihat (WIB). Minta operator memilih paket lengkap terakhir sebelum kejadian dan memulihkannya pada instance terpisah. Periksa satu kartu yang dikenal melalui tampilan dosen dan peserta, termasuk gambar unggahan dan pratinjau tautan.
+
+Pada Jumat, 27 November 2026, latihan di Pi 5 membuktikan kedua gambar tetap tampil setelah restart. Satu backup produksi juga sudah diverifikasi secara manual pukul 11.12 WIB. Backup harian otomatis belum terkonfirmasi. [Status operasional dan runbook pemulihan](docs/DEPLOY.md#serah-terima-backup-kelas)
 
 ## Jalankan lokal
 

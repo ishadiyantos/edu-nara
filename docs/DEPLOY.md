@@ -4,6 +4,88 @@ Target yang disetujui: Pi 5 ARM64, `/DATA/AppData/edu-nara` pada disk lokal.
 Path lama `/DATA/App` tidak ada; jangan gunakan. Jangan menaruh DB WAL pada NFS/SMB.
 Source boleh disinkron dari workspace NFS, runtime data harus lokal.
 
+## Serah terima backup kelas
+
+**Jumat, 27 November 2026 (WIB).** Paket kelas dapat dipulihkan di staging. Operasi backup harian produksi masih menunggu aktivasi dan bukti eksekusi penjadwal.
+
+| Bukti | Hasil pemeriksaan |
+|---|---|
+| Layanan produksi, 11.11 WIB | `current` dan tag `edu-nara:20261027T104145Z-35244` cocok. Container healthy, `/health` HTTP 200. Chromium membuka formulir `/join` dan `/admin/login` dengan HTTP 200. Skrip aktif masih versi DB saja. |
+| Kandidat | Runtime `06c7f04a7b46eaad4704f93668132388659cef03`; bukti latihan di commit dokumen `8e1232e3e85eba05906332ced3043f7b4e765f9e`. Checkout bersih runtime lulus `./scripts/deploy.sh --dry-run` dan manifest memuat skrip terjadwal. |
+| Backup operasional, 11.12 WIB | Container sekali jalan dari image ARM64 yang lulus latihan, UID 1000, memakai bind data produksi hanya-baca dan bind backup biasa. Entry point `scripts/scheduled-backup.ts` selesai dengan retensi 0 untuk pemanggilan ini. Paket `/DATA/AppData/edu-nara/backups/edu-nara-20261127T041203Z.db` lulus integrity, nol pelanggaran foreign key, dan 7/7 ID media cocok ukuran serta SHA-256. |
+| Pemulihan dan smoke Board | Di staging, dosen dan peserta melihat unggahan dan pratinjau setelah restart. Di produksi, penggantian container dan smoke Board menunggu jendela serta kelas uji yang disetujui. |
+| Penjadwalan dan salinan | Zona waktu host WIB. Crontab root dan akun deploy kosong. Pemeriksaan cron sistem dan unit systemd lokal tidak menemukan pemanggil entry point; tidak ditemukan timer bernama Edu Nara. Belum ada bukti konsumen salinan eksternal aktif. Operator penyimpanan perlu mengonfirmasi tujuan dan waktu salinan terakhir. |
+
+### Memilih paket pemulihan
+
+Pilih **paket lengkap terbaru sebelum kejadian**. Timestamp pada nama file memakai UTC. Gunakan direktori salinan di luar Pi bila itu sumber pemulihan. Simpan kode berikut sebagai `pilih-paket.py` di direktori kerja operator. Jalankan hanya pada snapshot selesai. Pemeriksaan membaca paket tanpa menulis dan mencocokkan semua referensi dengan isi manifest.
+
+```python
+import hashlib
+import pathlib
+import re
+import sqlite3
+import sys
+from datetime import datetime
+from contextlib import closing
+
+directory = pathlib.Path(sys.argv[1]).resolve(strict=True)
+pattern = re.compile(r"edu-nara-[0-9]{8}T[0-9]{6}Z\.db")
+uuid = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+cutoff = sys.argv[2] if len(sys.argv) == 3 else None
+if cutoff:
+    datetime.strptime(cutoff, "%Y%m%dT%H%M%SZ")
+for path in sorted(directory.iterdir(), reverse=True):
+    if not pattern.fullmatch(path.name) or path.is_symlink() or not path.is_file():
+        continue
+    if cutoff and path.name[9:-3] > cutoff:
+        continue
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+            if list(db.execute("PRAGMA integrity_check")) != [("ok",)]:
+                raise ValueError("integrity")
+            if db.execute("PRAGMA foreign_key_check").fetchone():
+                raise ValueError("foreign keys")
+            refs = {r[0] for r in db.execute("""
+                SELECT image_id FROM board_posts WHERE image_id IS NOT NULL
+                UNION SELECT preview_image_id FROM board_posts WHERE preview_image_id IS NOT NULL
+            """)}
+            count = len(refs)
+            for key, size, digest, data in db.execute(
+                "SELECT id, size, sha256, content FROM edu_nara_backup_media_v1"
+            ):
+                if (key not in refs or not uuid.fullmatch(key) or len(data) != size
+                        or hashlib.sha256(data).hexdigest() != digest):
+                    raise ValueError("manifest")
+                refs.remove(key)
+            if refs:
+                raise ValueError("incomplete")
+        print(f"integrity=ok foreign_keys=0 media_verified={count}", file=sys.stderr)
+        print(path)
+        break
+    except (sqlite3.Error, ValueError, TypeError, OSError):
+        print(f"Periksa {path.name}: paket lama, tidak lengkap, atau gagal dibaca.", file=sys.stderr)
+else:
+    sys.exit("Tidak menemukan paket lengkap yang lolos verifikasi.")
+```
+
+```sh
+# Tanpa batas waktu: paket valid terakhir. Untuk pemulihan pada waktu tertentu,
+# tambahkan batas UTC, misalnya 20261127T041203Z sebagai argumen terakhir.
+PACKAGE=$(python3 pilih-paket.py /DATA/AppData/edu-nara/backups) || exit 1
+export PACKAGE
+```
+
+Perintah itu mencari paket terbaru dalam direktori yang diberikan. Argumen waktu membatasi pilihan hingga detik tersebut, inklusif. Catat peringatan bila kandidat terbaru dilewati. Bila tidak ada paket valid, pertahankan semua artefak dan minta salinan terdahulu pada operator penyimpanan. Untuk menguji pemindahan ke media lain, cocokkan SHA-256 file paket sebelum dan setelah transfer, lalu jalankan pemeriksa pada tujuan. Lanjutkan dengan [restore ke direktori kosong dan verifikasi gambar](#pulihkan-paket-kelas-dengan-media-board).
+
+### Aktivasi dan pengawasan operator
+
+1. Sepakati jendela produksi dan Board sintetis untuk smoke dengan dosen. Catat target `current`, tag dan ID image lama. Deploy dari checkout bersih SHA runtime yang tertera di atas memakai prosedur rilis. Catat waktu WIB, exit code 0, tag/image dan target symlink baru, health dan hasil membuka kartu uji melalui browser.
+2. Setelah rilis aktif terverifikasi dan perubahan host disetujui, pasang **hanya job backup** dari contoh cron di bawah pada host berzona WIB. Pertahankan jadwal lain. Gunakan identitas operator yang dapat menjalankan Docker dan menulis log privat. Catat zona waktu, pemanggil, jadwal dan retensi efektif.
+3. Sesudah jadwal berjalan, cocokkan waktu dispatch dari jurnal cron dengan baris `Backup snapshot complete` di log job dan timestamp paket baru. Jalankan pemeriksa di atas pada paket tersebut. Jika salinan eksternal aktif, konfirmasikan bahwa paket yang sama tiba dan lolos pemeriksaan di tujuan. Bila ada kegagalan, simpan paket valid sebelumnya, periksa ruang disk, izin mount dan media yang dirujuk, kemudian ulangi backup sebelum menyatakan layanan siap.
+
+**Gate Fase 6** dijadwalkan terpisah setelah aktivasi MVP. Gate mencakup suite lintas fitur, regresi dan uji kapasitas 100 peserta di staging. [Kriteria Fase 6](FEATURES.md#fase-6--stabilitas-akhir-rilis-v10)
+
 ## Baseline Pi 5 dan cakupan backup
 
 **Observasi langsung, Jumat, 27 November 2026, pukul 10.57 WIB.** Operator dapat mengulangi pemeriksaan berikut saat berganti rilis. Semua pemeriksaan produksi pada audit ini bersifat baca saja.
@@ -113,12 +195,10 @@ Untuk jadwal otomatis, sediakan direktori backup lokal terpisah, lalu panggil
 `node --import tsx scripts/scheduled-backup.ts` via cron di host. Retensi snapshot
 aktif hanya bila `BACKUP_RETENTION_DAYS` disetel positif; hapus hanya snapshot
 bernama `edu-nara-YYYYMMDDTHHMMSSZ.db`. Gunakan media di luar Pi untuk salinan
-pemulihan bencana. Contoh root crontab, backup tiap hari pukul 02:15 WIB dan
-sesi bersih pukul 02:45 WIB:
+pemulihan bencana. Contoh root crontab untuk backup pukul 02.15 WIB pada host berzona WIB:
 
 ```cron
-15 2 * * * cd /DATA/AppData/edu-nara/current && docker compose --project-name edu-nara exec -T app node --import tsx scripts/scheduled-backup.ts >> /var/log/edu-nara-backup.log 2>&1
-45 2 * * * cd /DATA/AppData/edu-nara/current && docker compose --project-name edu-nara exec -T app node --import tsx scripts/maintenance.ts >> /var/log/edu-nara-maintenance.log 2>&1
+15 2 * * * umask 077; cd /DATA/AppData/edu-nara/current && /usr/bin/flock -n /run/lock/edu-nara-backup.lock /usr/bin/docker compose --project-name edu-nara exec -T app node --import tsx scripts/scheduled-backup.ts >> /var/log/edu-nara-backup.log 2>&1
 ```
 
 Set `DATABASE_PATH=/app/data/edu-nara.db`, `BACKUP_DIR` ke direktori backup persisten
@@ -246,25 +326,29 @@ Empat tangkapan kartu ada di subdirektori privat `render/` pada direktori latiha
 
 ### Snapshot DB lama atau CLI manual
 
-Uji restore **salinan** pada direktori lokal terpisah: gunakan snapshot sebagai
-`DATABASE_PATH`, jangan mount volume produksi. Contoh uji terisolasi terhadap backup:
+Pulihkan salinan DB lama di direktori staging kosong. Jalankan pemeriksaan integritas dan foreign key. Untuk kelas yang merujuk gambar, cari salinan uploads yang sesuai, periksa setiap ID, lalu ulangi pemeriksaan kartu melalui dosen dan peserta. Tanpa salinan uploads yang sesuai, laporkan gambar yang belum dapat dipulihkan.
+
+### Rollback rilis aplikasi
+
+Jika deploy gagal atau smoke Board gagal, operator memeriksa container aktual, target `current`, dan kompatibilitas skema. Untuk kandidat `06c7f04`, perubahan tabel pengemasan terjadi pada salinan backup. Catat `PREVIOUS` sebagai path absolut release lama sebelum deploy. Pada jendela rollback yang disetujui, gunakan image lama yang sudah tersimpan, bind data dan backup yang sama, serta konfigurasi privat release tersebut. Pada Pi 5:
 
 ```sh
-mkdir -m 700 /tmp/edu-nara-restore
-cp /DATA/AppData/edu-nara/backups/edu-nara-YYYYMMDDTHHMMSSZ.db /tmp/edu-nara-restore/restore.db
-DATABASE_PATH=/tmp/edu-nara-restore/restore.db node --import tsx scripts/migrate.ts
-node -e "const D=require('better-sqlite3');const d=new D('/tmp/edu-nara-restore/restore.db');console.log(d.pragma('integrity_check',{simple:true}),d.prepare('select count(*) as admins from admin_users').get());d.close()"
-HOST=127.0.0.1 UPLOAD_DIR=/tmp/edu-nara-restore/uploads DATABASE_PATH=/tmp/edu-nara-restore/restore.db ORIGIN=http://127.0.0.1:3001 COOKIE_SECURE=false PORT=3001 node --env-file=/DATA/AppData/edu-nara/private/.env --import tsx scripts/start.ts
+(
+set -eu
+base=/DATA/AppData/edu-nara
+test "$(dirname "$(realpath -e "$PREVIOUS")")" = "$base/releases"
+export EDU_NARA_IMAGE="edu-nara:$(basename "$PREVIOUS")"
+export EDU_NARA_BIND_IP=10.200.10.5 EDU_NARA_DATA_DIR="$base/data" EDU_NARA_BACKUP_DIR="$base/backups"
+exec 9>>"$base/.deploy.lock"
+flock -n 9
+docker image inspect --format '{{.Id}}' "$EDU_NARA_IMAGE"
+docker compose --project-name edu-nara --env-file "$base/private/.env" -f "$PREVIOUS/compose.yaml" up -d --no-build --no-deps --wait app
+test "$(docker inspect -f '{{.Config.Image}} {{.State.Health.Status}}' edu-nara-app-1)" = "$EDU_NARA_IMAGE healthy"
+curl -fsS http://10.200.10.5:3000/health
+ln -s "$PREVIOUS" "$base/.current-rollback-$$"
+mv -Tf "$base/.current-rollback-$$" "$base/current"
+readlink -e "$base/current"
+)
 ```
 
-Verify integrity `ok`, expected admin/activity/session/response counts, health endpoint
-and login/session access in isolated browser. Do not expose restored instance on network.
-Automated integration tests verify WAL snapshot restore, integrity and records on a
-temporary DB; this is not proof of a production restore. Never restore over live DB.
-For recovery: stop app, preserve old volume copy, restore validated DB in new directory,
-ensure no stale WAL/SHM, set UID1000 ownership, start app, verify health and data.
-
-
-Rollback source memakai image tag rilis sebelumnya dan `.env` yang sama; repoint
-current hanya setelah healthy. Rollback schema bukan otomatis; restore backup atau
-pilih rilis kompatibel, jangan menurunkan migrasi secara spekulatif.
+Verifikasi kembali Board uji dan kemampuan backup dari image yang aktif. Bila skema tidak kompatibel, pertahankan data produksi dan lanjutkan pemulihan terisolasi bersama operator. Rollback aplikasi ke image Oktober juga mengembalikan skrip terjadwal ke format DB saja.
